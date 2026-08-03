@@ -106,6 +106,7 @@ model Run {
   workflowId String
   workflow   Workflow   @relation(fields: [workflowId], references: [id])
   status     String
+  input      String?
   startedAt  DateTime   @default(now())
   finishedAt DateTime?
 
