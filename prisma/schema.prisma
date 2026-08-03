@@ -54,6 +54,21 @@ model Team {
   members      User[]
   workflows    Workflow[]
   invites      TeamInvite[]
+  customTools  CustomTool[]
+}
+
+model CustomTool {
+  id          String   @id @default(cuid())
+  teamId      String
+  team        Team     @relation(fields: [teamId], references: [id])
+  name        String
+  description String
+  parameters  Json
+  webhookUrl  String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([teamId, name])
 }
 
 model TeamInvite {

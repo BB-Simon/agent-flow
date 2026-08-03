@@ -16,6 +16,13 @@ interface Graph {
 }
 
 const AGENT_NODE_TYPE = 'AgentNode';
+const TOOL_NODE_TYPE = 'ToolNode';
+const BUILT_IN_TOOL_NAMES = new Set([
+  'web_search',
+  'calculator',
+  'http_request',
+  'date_time',
+]);
 
 /**
  * Structural + semantic checks on a saved workflow graph. Returns a list of
@@ -99,6 +106,33 @@ export function validateWorkflowGraph(graphJson: unknown): string[] {
     if (missing.length > 0) {
       errors.push(
         `AgentNode "${node.id}" is missing required config: ${missing.join(', ')}`,
+      );
+    }
+  }
+
+  for (const node of nodes) {
+    if (node.type !== TOOL_NODE_TYPE || typeof node.id !== 'string') continue;
+    const data = (node.data ?? {}) as Record<string, unknown>;
+
+    if (data.kind === 'built-in') {
+      if (
+        typeof data.builtInTool !== 'string' ||
+        !BUILT_IN_TOOL_NAMES.has(data.builtInTool)
+      ) {
+        errors.push(
+          `ToolNode "${node.id}" has an invalid "builtInTool" (expected one of: ${Array.from(BUILT_IN_TOOL_NAMES).join(', ')})`,
+        );
+      }
+    } else if (data.kind === 'custom') {
+      if (
+        typeof data.customToolId !== 'string' ||
+        data.customToolId.length === 0
+      ) {
+        errors.push(`ToolNode "${node.id}" is missing "customToolId"`);
+      }
+    } else {
+      errors.push(
+        `ToolNode "${node.id}" must set "kind" to "built-in" or "custom"`,
       );
     }
   }

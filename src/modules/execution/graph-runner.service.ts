@@ -1,7 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Prisma } from '../../../generated/prisma/client';
-import { PrismaService } from '../../prisma/prisma.service';
+import { ToolDefinition, ToolExecutor } from '../agents/agents.types';
 import { AgentsService } from '../agents/agents.service';
+import {
+  ResolvedTool,
+  ToolsResolverService,
+} from '../agents/tools/tools-resolver.service';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   GraphEdge,
   GraphNode,
@@ -30,6 +35,7 @@ export class GraphRunnerService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly agentsService: AgentsService,
+    private readonly toolsResolver: ToolsResolverService,
   ) {}
 
   async run(runId: string): Promise<void> {
@@ -39,6 +45,7 @@ export class GraphRunnerService {
     });
 
     const graph = run.workflow.graphJson as unknown as WorkflowGraph;
+    const teamId = run.workflow.teamId;
     const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
     const maxIterations = graph.config?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
 
@@ -87,7 +94,10 @@ export class GraphRunnerService {
           node,
           activation.input,
           graph,
+          nodesById,
           aggregatorBuffers,
+          runId,
+          teamId,
         );
 
         if (result.status === 'waiting') {
@@ -120,7 +130,10 @@ export class GraphRunnerService {
     node: GraphNode,
     input: string,
     graph: WorkflowGraph,
+    nodesById: Map<string, GraphNode>,
     aggregatorBuffers: Map<string, string[]>,
+    runId: string,
+    teamId: string,
   ): Promise<NodeResult> {
     switch (node.type) {
       case 'InputNode':
@@ -138,6 +151,14 @@ export class GraphRunnerService {
           model?: string;
           temperature?: number;
         };
+        const { tools, executeTool } = await this.buildToolset(
+          graph,
+          nodesById,
+          node.id,
+          teamId,
+          runId,
+        );
+
         const result = await this.agentsService.streamCompletion(
           {
             systemPrompt: data.systemPrompt ?? '',
@@ -145,11 +166,14 @@ export class GraphRunnerService {
             temperature: data.temperature,
           },
           [{ role: 'user', content: input }],
+          undefined,
+          tools,
+          executeTool,
         );
         return {
           status: 'ok',
           output: result.content,
-          nextNodeIds: this.outgoing(graph, node.id),
+          nextNodeIds: this.sequentialOutgoing(graph, node.id, nodesById),
           eventPayload: { output: result.content, usage: result.usage },
         };
       }
@@ -215,6 +239,11 @@ export class GraphRunnerService {
       }
 
       case 'ToolNode':
+        throw new Error(
+          `ToolNode "${node.id}" was reached in the message flow directly. Tools must be attached ` +
+            'to an AgentNode via an edge, not wired into the sequential path.',
+        );
+
       case 'HumanReviewNode':
         throw new Error(`${node.type} execution is not yet implemented`);
 
@@ -223,10 +252,93 @@ export class GraphRunnerService {
     }
   }
 
+  /**
+   * A ToolNode reachable from an AgentNode via an outgoing edge is treated
+   * as a tool that agent has access to for this call, not a sequential
+   * next step — so it's resolved into an OpenAI tool definition + executor
+   * here rather than queued like a normal downstream node.
+   */
+  private async buildToolset(
+    graph: WorkflowGraph,
+    nodesById: Map<string, GraphNode>,
+    agentNodeId: string,
+    teamId: string,
+    runId: string,
+  ): Promise<{
+    tools: ToolDefinition[] | undefined;
+    executeTool: ToolExecutor | undefined;
+  }> {
+    const toolNodes = graph.edges
+      .filter((e) => e.source === agentNodeId)
+      .map((e) => nodesById.get(e.target))
+      .filter((n): n is GraphNode => !!n && n.type === 'ToolNode');
+
+    if (toolNodes.length === 0) {
+      return { tools: undefined, executeTool: undefined };
+    }
+
+    const resolved = new Map<string, ResolvedTool & { nodeId: string }>();
+    for (const toolNode of toolNodes) {
+      try {
+        const tool = await this.toolsResolver.resolve(toolNode, teamId);
+        resolved.set(tool.name, { ...tool, nodeId: toolNode.id });
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Unknown error';
+        await this.logEvent(runId, toolNode.id, 'node.error', { message });
+      }
+    }
+
+    const tools = Array.from(resolved.values()).map((r) => r.definition);
+
+    const executeTool: ToolExecutor = async (toolName, args) => {
+      const tool = resolved.get(toolName);
+      if (!tool) {
+        await this.logEvent(runId, agentNodeId, 'node.tool_call', {
+          toolName,
+          arguments: args,
+          error: 'Unknown tool',
+        });
+        return `Error: tool "${toolName}" is not available`;
+      }
+      try {
+        const result = await tool.execute(args);
+        await this.logEvent(runId, tool.nodeId, 'node.tool_call', {
+          toolName,
+          arguments: args,
+          result,
+        });
+        return result;
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : 'Unknown error';
+        await this.logEvent(runId, tool.nodeId, 'node.tool_call', {
+          toolName,
+          arguments: args,
+          error: message,
+        });
+        return `Error calling tool "${toolName}": ${message}`;
+      }
+    };
+
+    return { tools, executeTool };
+  }
+
   private outgoing(graph: WorkflowGraph, nodeId: string): string[] {
     return graph.edges
       .filter((e: GraphEdge) => e.source === nodeId)
       .map((e) => e.target);
+  }
+
+  private sequentialOutgoing(
+    graph: WorkflowGraph,
+    nodeId: string,
+    nodesById: Map<string, GraphNode>,
+  ): string[] {
+    return graph.edges
+      .filter((e) => e.source === nodeId)
+      .map((e) => e.target)
+      .filter((targetId) => nodesById.get(targetId)?.type !== 'ToolNode');
   }
 
   private async logEvent(
