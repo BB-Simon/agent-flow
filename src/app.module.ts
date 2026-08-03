@@ -1,0 +1,33 @@
+import { Module } from '@nestjs/common';
+import { ConfigModule } from '@nestjs/config';
+import { ThrottlerModule } from '@nestjs/throttler';
+import { AppController } from './app.controller';
+import { AppService } from './app.service';
+import { AuthModule } from './modules/auth/auth.module';
+import { UsersModule } from './modules/users/users.module';
+import { WorkflowsModule } from './modules/workflows/workflows.module';
+import { ExecutionModule } from './modules/execution/execution.module';
+import { AgentsModule } from './modules/agents/agents.module';
+import { BillingModule } from './modules/billing/billing.module';
+import { UsageModule } from './modules/usage/usage.module';
+import { WebsocketModule } from './modules/websocket/websocket.module';
+import { PrismaModule } from './prisma/prisma.module';
+
+@Module({
+  imports: [
+    ConfigModule.forRoot({ isGlobal: true }),
+    ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }]),
+    PrismaModule,
+    AuthModule,
+    UsersModule,
+    WorkflowsModule,
+    ExecutionModule,
+    AgentsModule,
+    BillingModule,
+    UsageModule,
+    WebsocketModule,
+  ],
+  controllers: [AppController],
+  providers: [AppService],
+})
+export class AppModule {}

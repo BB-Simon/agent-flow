@@ -1,0 +1,132 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  MEMBER
+}
+
+enum Plan {
+  FREE
+  PRO
+  TEAM
+}
+
+model User {
+  id            String   @id @default(cuid())
+  email         String   @unique
+  passwordHash  String?
+  oauthProvider String?
+  createdAt     DateTime @default(now())
+
+  teamId String?
+  team   Team?   @relation(fields: [teamId], references: [id])
+  role   Role    @default(MEMBER)
+
+  emailVerified             Boolean   @default(false)
+  emailVerificationTokenHash String?  @unique
+  emailVerificationExpiresAt DateTime?
+
+  passwordResetTokenHash String?   @unique
+  passwordResetExpiresAt DateTime?
+
+  refreshTokenHash String?
+
+  sentInvites TeamInvite[]
+}
+
+model Team {
+  id               String   @id @default(cuid())
+  name             String
+  stripeCustomerId String?
+
+  subscription Subscription?
+  members      User[]
+  workflows    Workflow[]
+  invites      TeamInvite[]
+}
+
+model TeamInvite {
+  id          String    @id @default(cuid())
+  teamId      String
+  team        Team      @relation(fields: [teamId], references: [id])
+  email       String
+  role        Role      @default(MEMBER)
+  tokenHash   String    @unique
+  invitedById String
+  invitedBy   User      @relation(fields: [invitedById], references: [id])
+  expiresAt   DateTime
+  acceptedAt  DateTime?
+  createdAt   DateTime  @default(now())
+}
+
+model Subscription {
+  id               String    @id @default(cuid())
+  teamId           String    @unique
+  team             Team      @relation(fields: [teamId], references: [id])
+  plan             Plan      @default(FREE)
+  status           String
+  stripeSubId      String?
+  currentPeriodEnd DateTime?
+}
+
+model Workflow {
+  id        String   @id @default(cuid())
+  name      String
+  graphJson Json
+  teamId    String
+  team      Team     @relation(fields: [teamId], references: [id])
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  runs     Run[]
+  versions WorkflowVersion[]
+}
+
+model WorkflowVersion {
+  id         String   @id @default(cuid())
+  workflowId String
+  workflow   Workflow @relation(fields: [workflowId], references: [id], onDelete: Cascade)
+  graphJson  Json
+  createdAt  DateTime @default(now())
+}
+
+model Run {
+  id         String     @id @default(cuid())
+  workflowId String
+  workflow   Workflow   @relation(fields: [workflowId], references: [id])
+  status     String
+  startedAt  DateTime   @default(now())
+  finishedAt DateTime?
+
+  events RunEvent[]
+}
+
+model RunEvent {
+  id        String   @id @default(cuid())
+  runId     String
+  run       Run      @relation(fields: [runId], references: [id])
+  nodeId    String
+  eventType String
+  payload   Json
+  timestamp DateTime @default(now())
+}
+
+model UsageRecord {
+  id          String   @id @default(cuid())
+  teamId      String
+  tokensUsed  Int
+  runsCount   Int
+  periodStart DateTime
+  periodEnd   DateTime
+}
