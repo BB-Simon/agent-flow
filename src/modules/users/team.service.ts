@@ -115,4 +115,45 @@ export class TeamService {
       select: { id: true, email: true, role: true },
     });
   }
+
+  /**
+   * Removing a member never leaves them teamless — every account is expected
+   * to have a team (same invariant signup relies on) — so they're spun back
+   * out into their own fresh personal team, exactly like a new signup.
+   */
+  async removeMember(
+    teamId: string,
+    targetUserId: string,
+    requestedByUserId: string,
+  ) {
+    if (targetUserId === requestedByUserId) {
+      throw new BadRequestException('You cannot remove yourself from the team');
+    }
+
+    const target = await this.prisma.user.findUnique({
+      where: { id: targetUserId },
+    });
+    if (!target || target.teamId !== teamId) {
+      throw new NotFoundException('Team member not found');
+    }
+
+    if (target.role === Role.OWNER) {
+      const ownerCount = await this.prisma.user.count({
+        where: { teamId, role: Role.OWNER },
+      });
+      if (ownerCount <= 1) {
+        throw new BadRequestException('A team must have at least one OWNER');
+      }
+    }
+
+    await this.prisma.$transaction(async (tx) => {
+      const personalTeam = await tx.team.create({
+        data: { name: `${target.email.split('@')[0]}'s Team` },
+      });
+      await tx.user.update({
+        where: { id: targetUserId },
+        data: { teamId: personalTeam.id, role: Role.OWNER },
+      });
+    });
+  }
 }
