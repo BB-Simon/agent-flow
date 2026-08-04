@@ -11,9 +11,11 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { PlanLimit } from '../../common/decorators/plan-limit.decorator';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
+import { SubscriptionGuard } from '../../common/guards/subscription.guard';
 import { requireTeamId } from '../../common/utils/team.util';
 import { JwtPayload } from '../auth/auth.constants';
 import { CreateWorkflowDto } from './dto/create-workflow.dto';
@@ -26,6 +28,8 @@ export class WorkflowsController {
   constructor(private readonly workflowsService: WorkflowsService) {}
 
   @Post()
+  @UseGuards(SubscriptionGuard)
+  @PlanLimit('workflows')
   create(@CurrentUser() user: JwtPayload, @Body() dto: CreateWorkflowDto) {
     return this.workflowsService.create(requireTeamId(user), dto);
   }

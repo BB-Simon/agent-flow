@@ -7,19 +7,18 @@ import {
   ToolsResolverService,
 } from '../agents/tools/tools-resolver.service';
 import { PrismaService } from '../../prisma/prisma.service';
+import { NotificationsService } from '../notifications/notifications.service';
+import { ExecutionGateway } from '../websocket/execution.gateway';
 import {
+  Activation,
   GraphEdge,
   GraphNode,
+  PausedState,
   RouterBranch,
   WorkflowGraph,
 } from './execution.types';
 
 const DEFAULT_MAX_ITERATIONS = 50;
-
-interface Activation {
-  nodeId: string;
-  input: string;
-}
 
 interface NodeResult {
   status: 'ok' | 'waiting';
@@ -36,6 +35,8 @@ export class GraphRunnerService {
     private readonly prisma: PrismaService,
     private readonly agentsService: AgentsService,
     private readonly toolsResolver: ToolsResolverService,
+    private readonly executionGateway: ExecutionGateway,
+    private readonly notificationsService: NotificationsService,
   ) {}
 
   async run(runId: string): Promise<void> {
@@ -46,6 +47,8 @@ export class GraphRunnerService {
 
     const graph = run.workflow.graphJson as unknown as WorkflowGraph;
     const teamId = run.workflow.teamId;
+    const workflowId = run.workflowId;
+    const workflowName = run.workflow.name;
     const nodesById = new Map(graph.nodes.map((n) => [n.id, n]));
     const maxIterations = graph.config?.maxIterations ?? DEFAULT_MAX_ITERATIONS;
 
@@ -54,12 +57,16 @@ export class GraphRunnerService {
       data: { status: 'running' },
     });
 
-    const queue: Activation[] = graph.nodes
-      .filter((n) => n.type === 'InputNode')
-      .map((n) => ({ nodeId: n.id, input: run.input ?? '' }));
-
-    const aggregatorBuffers = new Map<string, string[]>();
-    let iterations = 0;
+    const paused = run.pausedState as unknown as PausedState | null;
+    const queue: Activation[] = paused
+      ? paused.queue
+      : graph.nodes
+          .filter((n) => n.type === 'InputNode')
+          .map((n) => ({ nodeId: n.id, input: run.input ?? '' }));
+    const aggregatorBuffers = paused
+      ? new Map(Object.entries(paused.aggregatorBuffers))
+      : new Map<string, string[]>();
+    let iterations = paused?.iterations ?? 0;
 
     while (queue.length > 0) {
       iterations += 1;
@@ -67,7 +74,7 @@ export class GraphRunnerService {
         await this.logEvent(runId, 'system', 'node.error', {
           message: `Max iteration limit (${maxIterations}) exceeded`,
         });
-        await this.finishRun(runId, 'failed');
+        await this.finishRun(runId, 'failed', workflowId, teamId, workflowName);
         return;
       }
 
@@ -87,6 +94,20 @@ export class GraphRunnerService {
         await this.logEvent(runId, node.id, 'node.started', {
           type: node.type,
         });
+      }
+
+      if (node.type === 'HumanReviewNode') {
+        await this.pauseForHumanReview(
+          runId,
+          node.id,
+          activation.input,
+          queue,
+          aggregatorBuffers,
+          iterations,
+          teamId,
+          workflowName,
+        );
+        return;
       }
 
       try {
@@ -118,12 +139,58 @@ export class GraphRunnerService {
         const message =
           error instanceof Error ? error.message : 'Unknown error';
         await this.logEvent(runId, node.id, 'node.error', { message });
-        await this.finishRun(runId, 'failed');
+        await this.finishRun(runId, 'failed', workflowId, teamId, workflowName);
         return;
       }
     }
 
-    await this.finishRun(runId, 'completed');
+    await this.finishRun(runId, 'completed', workflowId, teamId, workflowName);
+  }
+
+  /**
+   * Persists everything needed to resume this run later (possibly in a
+   * different worker), marks it waiting_human, and notifies any subscribed
+   * clients. The run's BullMQ job simply returns after this — it's not a
+   * failure, the graph is just paused pending a human decision.
+   */
+  private async pauseForHumanReview(
+    runId: string,
+    nodeId: string,
+    input: string,
+    remainingQueue: Activation[],
+    aggregatorBuffers: Map<string, string[]>,
+    iterations: number,
+    teamId: string,
+    workflowName: string,
+  ) {
+    const pausedState: PausedState = {
+      queue: remainingQueue,
+      aggregatorBuffers: Object.fromEntries(aggregatorBuffers),
+      iterations,
+    };
+
+    await this.prisma.run.update({
+      where: { id: runId },
+      data: {
+        status: 'waiting_human',
+        pendingReviewNodeId: nodeId,
+        pendingReviewInput: input,
+        pausedState: pausedState as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    this.executionGateway.emitToRun(runId, 'run.waiting_human', {
+      runId,
+      nodeId,
+      input,
+    });
+
+    await this.notificationsService.notifyHumanReviewNeeded(
+      runId,
+      teamId,
+      workflowName,
+      nodeId,
+    );
   }
 
   private async executeNode(
@@ -159,17 +226,32 @@ export class GraphRunnerService {
           runId,
         );
 
+        const model = data.model ?? '';
         const result = await this.agentsService.streamCompletion(
           {
             systemPrompt: data.systemPrompt ?? '',
-            model: data.model ?? '',
+            model,
             temperature: data.temperature,
           },
           [{ role: 'user', content: input }],
-          undefined,
+          (delta) =>
+            this.logEvent(runId, node.id, 'node.token', { token: delta }),
           tools,
           executeTool,
         );
+
+        await this.prisma.tokenUsageLog.create({
+          data: {
+            teamId,
+            runId,
+            nodeId: node.id,
+            model,
+            promptTokens: result.usage.promptTokens,
+            completionTokens: result.usage.completionTokens,
+            totalTokens: result.usage.totalTokens,
+          },
+        });
+
         return {
           status: 'ok',
           output: result.content,
@@ -245,7 +327,11 @@ export class GraphRunnerService {
         );
 
       case 'HumanReviewNode':
-        throw new Error(`${node.type} execution is not yet implemented`);
+        // Handled before executeNode is ever called (see run()); reaching
+        // this is a bug, not a user-facing config error.
+        throw new Error(
+          `HumanReviewNode "${node.id}" reached executeNode unexpectedly`,
+        );
 
       default:
         throw new Error(`Unknown node type "${node.type}"`);
@@ -347,7 +433,7 @@ export class GraphRunnerService {
     eventType: string,
     payload: Record<string, unknown>,
   ) {
-    await this.prisma.runEvent.create({
+    const event = await this.prisma.runEvent.create({
       data: {
         runId,
         nodeId,
@@ -355,12 +441,34 @@ export class GraphRunnerService {
         payload: payload as Prisma.InputJsonValue,
       },
     });
+    this.executionGateway.emitRunEvent(runId, event);
   }
 
-  private async finishRun(runId: string, status: 'completed' | 'failed') {
+  private async finishRun(
+    runId: string,
+    status: 'completed' | 'failed',
+    workflowId: string,
+    teamId: string,
+    workflowName: string,
+  ) {
     await this.prisma.run.update({
       where: { id: runId },
       data: { status, finishedAt: new Date() },
     });
+
+    if (status === 'completed') {
+      await this.notificationsService.notifyRunCompleted(
+        runId,
+        teamId,
+        workflowName,
+      );
+    } else {
+      await this.notificationsService.notifyRunFailed(
+        runId,
+        workflowId,
+        teamId,
+        workflowName,
+      );
+    }
   }
 }

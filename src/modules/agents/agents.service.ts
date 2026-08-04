@@ -32,16 +32,17 @@ export class AgentsService {
   }
 
   /**
-   * Streams a single agent completion. `onToken` is invoked with each text
-   * delta as it arrives. When `tools`/`executeTool` are provided, this runs
-   * the full agentic tool-calling loop (call model -> execute requested
+   * Streams a single agent completion. `onToken` is awaited for each text
+   * delta as it arrives (so a caller can persist/broadcast it before the
+   * next chunk is processed). When `tools`/`executeTool` are provided, this
+   * runs the full agentic tool-calling loop (call model -> execute requested
    * tools -> feed results back -> call model again) up to MAX_TOOL_ROUNDS
    * rounds; without them it behaves exactly as a single completion call.
    */
   async streamCompletion(
     agentConfig: AgentConfig,
     messages: ChatMessage[],
-    onToken?: (delta: string) => void,
+    onToken?: (delta: string) => void | Promise<void>,
     tools?: ToolDefinition[],
     executeTool?: ToolExecutor,
   ): Promise<AgentCompletionResult> {
@@ -117,7 +118,7 @@ export class AgentsService {
     agentConfig: AgentConfig,
     conversation: ChatCompletionMessageParam[],
     tools: ToolDefinition[] | undefined,
-    onToken?: (delta: string) => void,
+    onToken?: (delta: string) => void | Promise<void>,
   ): Promise<StreamRoundResult> {
     const stream = await this.openai.chat.completions.create({
       model: agentConfig.model,
@@ -146,7 +147,7 @@ export class AgentsService {
 
       if (delta?.content) {
         content += delta.content;
-        onToken?.(delta.content);
+        await onToken?.(delta.content);
       }
 
       if (delta?.tool_calls) {

@@ -101,7 +101,10 @@ export class AuthService {
 
     const user = await this.prisma.$transaction(async (tx) => {
       const team = await tx.team.create({
-        data: { name: `${dto.email.split('@')[0]}'s Team` },
+        data: {
+          name: `${dto.email.split('@')[0]}'s Team`,
+          subscription: { create: { plan: 'FREE', status: 'active' } },
+        },
       });
       return tx.user.create({
         data: {
@@ -146,7 +149,10 @@ export class AuthService {
     if (!user) {
       user = await this.prisma.$transaction(async (tx) => {
         const team = await tx.team.create({
-          data: { name: `${email.split('@')[0]}'s Team` },
+          data: {
+            name: `${email.split('@')[0]}'s Team`,
+            subscription: { create: { plan: 'FREE', status: 'active' } },
+          },
         });
         return tx.user.create({
           data: {

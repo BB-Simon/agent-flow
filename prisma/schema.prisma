@@ -42,7 +42,9 @@ model User {
 
   refreshTokenHash String?
 
-  sentInvites TeamInvite[]
+  sentInvites    TeamInvite[]
+  createdApiKeys ApiKey[]
+  notifications  Notification[]
 }
 
 model Team {
@@ -50,11 +52,29 @@ model Team {
   name             String
   stripeCustomerId String?
 
-  subscription Subscription?
-  members      User[]
-  workflows    Workflow[]
-  invites      TeamInvite[]
-  customTools  CustomTool[]
+  subscription    Subscription?
+  members         User[]
+  workflows       Workflow[]
+  invites         TeamInvite[]
+  customTools     CustomTool[]
+  tokenUsageLogs  TokenUsageLog[]
+  usageRecords    UsageRecord[]
+  apiKeys         ApiKey[]
+}
+
+model ApiKey {
+  id          String    @id @default(cuid())
+  teamId      String
+  team        Team      @relation(fields: [teamId], references: [id])
+  name        String
+  keyHash     String    @unique
+  keyPrefix   String
+  scopes      String[]
+  createdById String
+  createdBy   User      @relation(fields: [createdById], references: [id])
+  lastUsedAt  DateTime?
+  revokedAt   DateTime?
+  createdAt   DateTime  @default(now())
 }
 
 model CustomTool {
@@ -93,6 +113,11 @@ model Subscription {
   status           String
   stripeSubId      String?
   currentPeriodEnd DateTime?
+
+  // When the subscription first entered "past_due" (Stripe payment failure).
+  // Cleared once it's active again. SubscriptionGuard allows a grace period
+  // measured from this timestamp before restricting access.
+  pastDueSince DateTime?
 }
 
 model Workflow {
@@ -125,7 +150,18 @@ model Run {
   startedAt  DateTime   @default(now())
   finishedAt DateTime?
 
-  events RunEvent[]
+  // Set while status is "waiting_human": which HumanReviewNode is pending
+  // and the content it's reviewing.
+  pendingReviewNodeId String?
+  pendingReviewInput  String?
+
+  // Serialized continuation state (remaining activation queue, aggregator
+  // buffers, iteration count) so a paused run can resume exactly where it
+  // left off, potentially in a different worker process/BullMQ job.
+  pausedState Json?
+
+  events         RunEvent[]
+  tokenUsageLogs TokenUsageLog[]
 }
 
 model RunEvent {
@@ -141,8 +177,44 @@ model RunEvent {
 model UsageRecord {
   id          String   @id @default(cuid())
   teamId      String
+  team        Team     @relation(fields: [teamId], references: [id])
   tokensUsed  Int
   runsCount   Int
   periodStart DateTime
   periodEnd   DateTime
+
+  @@unique([teamId, periodStart])
+}
+
+/**
+ * One row per OpenAI call (AgentNode execution), tied to the team and run
+ * that produced it. Purpose-built for usage aggregation/billing — separate
+ * from RunEvent, which logs every step type for full run replay.
+ */
+model TokenUsageLog {
+  id               String   @id @default(cuid())
+  teamId           String
+  team             Team     @relation(fields: [teamId], references: [id])
+  runId            String
+  run              Run      @relation(fields: [runId], references: [id])
+  nodeId           String
+  model            String
+  promptTokens     Int
+  completionTokens Int
+  totalTokens      Int
+  createdAt        DateTime @default(now())
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id])
+  type      String // run.completed | run.failed | human_review.needed | payment.failed
+  title     String
+  message   String
+  metadata  Json?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, readAt])
 }
